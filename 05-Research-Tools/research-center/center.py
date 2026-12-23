@@ -111,7 +111,7 @@ def export(data,out=BASE):
         if e['kind']=='预测':
             old=series.get(slot(e));series[slot(e)]=e;changes.append(dict(e,previous=old['amount'] if old else '',change=round(e['amount']-old['amount'],6) if old else ''))
     atomic(p/'预测版本.csv',csv_bytes(changes,keys+['previous','change']))
-    atomic(p/'预测误差.csv',csv_bytes(data['scores'],'key name date logged topic author unit forecast actual result review_date error abs_error baseline base_error in_range id'.split()))
+    atomic(p/'预测误差.csv',csv_bytes(data['scores'],'key name date logged topic author unit forecast actual result review_date error abs_error smape baseline base_error in_range range_ratio interval_score id'.split()))
     atomic(p/'批次索引.csv',csv_bytes(data['sources'],'seq kind period cut label digest logged'.split()))
     atomic(p/'初选迁移演练.csv',csv_bytes(data['replay'],'code name change old new passed'.split()))
     atomic(p/'事件.jsonl',''.join(canonical(e)+'\n' for e in data['log']))

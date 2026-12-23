@@ -400,6 +400,20 @@ with ledger.open_db(create=True) as db:
             self.assertEqual(scores[0]["error"], 2.0)
             self.assertEqual(scores[0]["result"], "同口径已结算")
             self.assertEqual(scores[0]["in_range"], 1)
+            # R09：sMAPE、区间宽度比与 Winkler 区间评分（α=0.2）
+            self.assertAlmostEqual(scores[0]["smape"], round(2 * 2 / (12 + 10), 6))
+            self.assertEqual(scores[0]["range_ratio"], round(12 / 8, 4))
+            self.assertEqual(scores[0]["interval_score"], 4.0)  # 命中：[8,12] 宽度 4
+            self.assertEqual(scores[1]["interval_score"], 5.0)  # 命中：[11,16] 宽度 5
+            # 脱靶惩罚检验：构造低估区间的独立序列，验证 10× 脱靶罚分
+            miss_f = dict(base_f, topic="虚构示例·脱靶测试（亿元）", amount=10.0, low=9.0, high=11.0)
+            self.assertEqual(ledger.append(db, [miss_f]), 1)
+            mf = [x for x in ledger.events(db) if x["topic"] == miss_f["topic"]][0]
+            miss_r = dict(rev, topic=miss_f["topic"], target=mf["id"], stage="证伪", amount=13.0)
+            self.assertEqual(ledger.append(db, [miss_r]), 1)
+            ms = [s for s in ledger.scored(ledger.events(db)) if s["id"] == mf["id"]][0]
+            self.assertEqual(ms["in_range"], 0)
+            self.assertEqual(ms["interval_score"], 22.0)  # 宽度 2 + 10*(13-11)=22
             # R11：禁止对已复核目标再次挂载新复核洗白结论
             wash = dict(rev, date="2026-05-01", pub="2026-05-01", stage="证伪", amount=5.0)
             with self.assertRaises(ValueError) as cm:
@@ -432,7 +446,7 @@ with ledger.open_db(create=True) as db:
                 ledger.append(db, [pool_excl])
             self.assertIn("先将模拟目标归零", str(cm.exception))
             self.assertEqual(ledger.append(db, [dict(sim0, date="2026-03-10", pub="2026-03-10", amount=0), pool_excl]), 2)
-            self.assertEqual(ledger.verify(db), 7)
+            self.assertEqual(ledger.verify(db), 9)
         # R17：CSV 注入转义保留纯负数字符串，拦截公式注入
         out = center.csv_bytes([{"a": "-12.5", "b": "-1+1", "c": "=SUM(A1)", "d": "+0.5%", "e": "@cmd"}], ["a", "b", "c", "d", "e"]).decode("utf-8-sig")
         self.assertIn("-12.5", out)

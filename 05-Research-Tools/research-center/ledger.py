@@ -174,7 +174,10 @@ def scored(log):
           review_date=rdate,error=round(actual-e['amount'],6) if final else None,
           abs_error=round(abs(actual-e['amount']),6) if final else None,baseline=e.get('base'),
           base_error=round(abs(actual-e['base']),6) if final and 'base' in e else None,
-          in_range=int(e['low']<=actual<=e['high']) if final and 'low' in e else None))
+          in_range=int(e['low']<=actual<=e['high']) if final and 'low' in e else None,
+          smape=(round(2*abs(actual-e['amount'])/(abs(actual)+abs(e['amount'])),6) if (abs(actual)+abs(e['amount']))>0 else 0.0) if final else None,
+          range_ratio=round(e['high']/e['low'],4) if 'low' in e and e['low']>0 else None,
+          interval_score=round((e['high']-e['low'])+10.0*max(0.0,e['low']-actual)+10.0*max(0.0,actual-e['high']),6) if final and 'low' in e else None))
     return out
 def check_state(log):
     pools={};targets={}
