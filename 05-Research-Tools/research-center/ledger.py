@@ -2,7 +2,7 @@
 from pathlib import Path
 from contextlib import contextmanager
 from datetime import date, datetime, timezone, timedelta
-import csv, io, sys, hashlib, math, re, json, sqlite3, zlib, os, tempfile
+import csv, io, sys, hashlib, math, re, json, sqlite3, zlib, os, tempfile, shutil
 
 BASE=Path(os.environ.get('RESEARCH_CENTER_HOME') or Path(__file__).resolve().parent).expanduser().resolve()
 DB=BASE/'资料库'/'投研.sqlite3'
@@ -50,16 +50,45 @@ def open_db(path=DB,create=False):
         db.rollback();raise
     finally:db.close()
 
+def _db_path(db):
+    row=db.execute('pragma database_list').fetchone()
+    f=row[2] if row else ''
+    return Path(f) if f else None
+def cas_dir(db):
+    p=_db_path(db)
+    return (p.parent/'原件库') if p else None
+def cas_find(db,uid):
+    p=_db_path(db)
+    if not p:return None
+    for root in (p.parent/'原件库',p.parent.parent/'原件库'):
+        c=root/uid[:2]/(uid+'.zlib')
+        if c.is_file():return c
+    return None
+
 def stash(db,kind,period,cut,label,b,revision=False):
     require(valid(cut) and cut<=today(),'资料截止日无效')
     uid=sha(b);old=db.execute('select * from source where kind=? and period=? order by seq desc',(kind,period)).fetchall()
     if any(r['digest']==uid for r in old):return False
     if old:require(cut>=old[0]['cut'],'新资料不能倒填在已有批次之前')
     require(not old or revision,'同一批次内容已改变，请检查来源后使用 --revision 明确保留修订版：'+label)
-    db.execute('insert or ignore into blob values(?,?)',(uid,zlib.compress(b,6)))
+    cdir=cas_dir(db)
+    if cdir is not None:
+        cpath=cdir/uid[:2]/(uid+'.zlib')
+        if not cpath.is_file():atomic(cpath,zlib.compress(b,6))
+        else:require(sha(zlib.decompress(cpath.read_bytes()))==uid,'外部原件库摘要冲突：'+uid[:12])
+        db.execute('insert or ignore into blob values(?,?)',(uid,b''))
+    else:
+        db.execute('insert or ignore into blob values(?,?)',(uid,zlib.compress(b,6)))
     db.execute('insert into source(kind,period,cut,label,digest,logged) values(?,?,?,?,?,?)',(kind,period,cut,label,uid,now()));return True
 def raw(db,uid):
-    b=zlib.decompress(db.execute('select raw from blob where digest=?',(uid,)).fetchone()[0]);require(sha(b)==uid,'原件校验失败');return b
+    row=db.execute('select raw from blob where digest=?',(uid,)).fetchone()
+    require(row is not None,'找不到原件索引：'+uid[:12])
+    if row['raw']:b=zlib.decompress(row['raw'])
+    else:
+        cpath=cas_find(db,uid)
+        require(cpath is not None,'缺少外部原件文件：'+uid[:12])
+        b=zlib.decompress(cpath.read_bytes())
+    require(sha(b)==uid,'原件校验失败');return b
 def rows(b):return list(csv.DictReader(io.StringIO(b.decode('utf-8-sig'),newline='')))
 def sources(db,cut=None,known=None):
     return [dict(r) for r in db.execute('select * from source where cut<=? and logged<=? order by cut,seq',(cut or today(),known or '9999'))]
@@ -232,7 +261,7 @@ def snapshot(db,directory,period,cut,revision=False):
     obj=canonical(dict(period=period,cut=cut,raw=[sha(a),sha(b)],companies=firms,sectors=sects,**meta)).encode()
     return stash(db,'全市场',period,cut,period+' 行业与公司',obj,revision)
 
-def verify(db):
+def verify(db,full=False):
     require(db.execute('pragma integrity_check').fetchone()[0]=='ok','数据库损坏')
     require(not db.execute('pragma foreign_key_check').fetchall(),'原件索引丢失')
     require(db.execute("select count(*) from sqlite_master where type='trigger'").fetchone()[0]>=6,'缺少只追加保护')
@@ -241,17 +270,64 @@ def verify(db):
         e=json.loads(r['body']);validate(e,seen);require(sha(canonical(e).encode())==r['uid'],'事件校验失败');seen[r['uid']]={**e,'id':r['uid'],'seq':r['seq'],'logged':r['logged']}
     check_state(seen.values())
     for s in db.execute('select * from source'):
-        b=raw(db,s['digest'])
-        if s['kind']=='全市场':
-            x=json.loads(b);require(x['period']==s['period'] and x['cut']==s['cut'],'截面索引不一致')
-            for key,h in zip(('companies','sectors'),x['raw']):require(rows(raw(db,h))==x[key],'截面和所存原件不一致')
+        if full:
+            b=raw(db,s['digest'])
+            if s['kind']=='全市场':
+                x=json.loads(b);require(x['period']==s['period'] and x['cut']==s['cut'],'截面索引不一致')
+                for key,h in zip(('companies','sectors'),x['raw']):require(rows(raw(db,h))==x[key],'截面和所存原件不一致')
+        else:
+            row=db.execute('select length(raw) as n from blob where digest=?',(s['digest'],)).fetchone()
+            require(row is not None,'找不到原件索引：'+s['digest'][:12])
+            if row['n']==0:
+                cpath=cas_find(db,s['digest'])
+                require(cpath is not None and cpath.stat().st_size>0,'缺少外部原件文件：'+s['digest'][:12])
     return len(seen)
 
 def backup(path=DB,dest=None):
-    require(Path(path).is_file(),'找不到原账本');dest=Path(dest) if dest else Path(path).parent/'备份'/('投研_'+datetime.now(Z).strftime('%Y%m%d_%H%M%S_%f')+'.sqlite3')
+    src=Path(path).resolve()
+    require(src.is_file(),'找不到原账本');dest=(Path(dest) if dest else src.parent/'备份'/('投研_'+datetime.now(Z).strftime('%Y%m%d_%H%M%S_%f')+'.sqlite3')).resolve()
     dest.parent.mkdir(parents=True,exist_ok=True)
     with dest.open('xb'):pass
-    a=sqlite3.connect(path);b=sqlite3.connect(dest)
-    try:a.backup(b);b.row_factory=sqlite3.Row;verify(b)
+    a=sqlite3.connect(src);b=sqlite3.connect(dest)
+    try:
+        a.backup(b);a.row_factory=sqlite3.Row;b.row_factory=sqlite3.Row
+        if dest.parent not in (src.parent,src.parent/'备份'):
+            for r in a.execute('select digest from blob where length(raw)=0'):
+                uid=r['digest'];src_c=cas_find(a,uid)
+                require(src_c is not None,'缺少外部原件文件：'+uid[:12])
+                dst_c=dest.parent/'原件库'/uid[:2]/(uid+'.zlib')
+                if not dst_c.is_file():
+                    dst_c.parent.mkdir(parents=True,exist_ok=True)
+                    shutil.copyfile(src_c,dst_c)
+        verify(b)
     finally:a.close();b.close()
     return dest
+
+def migrate_cas(path=DB,dest=None):
+    """Build a new slim SQLite ledger with all blobs extracted to <dest_dir>/原件库/ (never mutates path)."""
+    src=Path(path).resolve();require(src.is_file(),'找不到原账本')
+    require(dest is not None,'请指定迁移目标账本路径（不覆盖原文件）')
+    dst=Path(dest).resolve();require(not dst.exists(),'迁移目标已存在，请指定新路径：'+str(dst))
+    src_size=src.stat().st_size;cdir=dst.parent/'原件库'
+    a=sqlite3.connect(src);a.row_factory=sqlite3.Row
+    try:
+        blobs=a.execute('select digest from blob order by digest').fetchall()
+        srcs=a.execute('select seq,kind,period,cut,label,digest,logged from source order by seq').fetchall()
+        evts=a.execute('select seq,uid,logged,body from event order by seq').fetchall()
+        with open_db(dst,create=True) as b:
+            for r in blobs:
+                uid=r['digest'];data=raw(a,uid)
+                cpath=cdir/uid[:2]/(uid+'.zlib')
+                if not cpath.is_file():atomic(cpath,zlib.compress(data,6))
+                else:require(sha(zlib.decompress(cpath.read_bytes()))==uid,'外部原件库摘要冲突：'+uid[:12])
+                b.execute('insert into blob values(?,?)',(uid,b''))
+            for r in srcs:
+                b.execute('insert into source(seq,kind,period,cut,label,digest,logged) values(?,?,?,?,?,?,?)',
+                          (r['seq'],r['kind'],r['period'],r['cut'],r['label'],r['digest'],r['logged']))
+            for r in evts:
+                b.execute('insert into event(seq,uid,logged,body) values(?,?,?,?)',
+                          (r['seq'],r['uid'],r['logged'],r['body']))
+            verify(b,full=True)
+    finally:
+        a.close()
+    return dst,len(blobs),src_size,dst.stat().st_size

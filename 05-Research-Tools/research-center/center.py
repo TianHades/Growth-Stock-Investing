@@ -1,5 +1,5 @@
 """投研中心：python center.py --help。无联网依赖，除初始化外只从本地账本导出。"""
-from ledger import (BASE,DB,FIELDS,POOL,TYPES,open_db,append,import_events,snapshot,verify,backup,raw,rows,events,
+from ledger import (BASE,DB,FIELDS,POOL,TYPES,open_db,append,import_events,snapshot,verify,backup,migrate_cas,raw,rows,events,
                     stash,sources,parse_scan,view,scored,slot,canonical,atomic,now,today,require,valid)
 from pathlib import Path
 import argparse,sys,re,io,json,csv,sqlite3,math
@@ -135,7 +135,9 @@ def apply_file(file,path=DB,out=BASE):
 def main():
     parser=argparse.ArgumentParser(description='本地投研中心：只追加，按披露日和实际入库时间分别回查')
     sub=parser.add_subparsers(dest='cmd',required=True)
-    for k,desc in [('init','首次建库；相同批次幂等'),('build','重建当前交付视图'),('verify','校验数据库、归档和事件'),('backup','新建并校验备份'),('queue','显示待核验事项')]:sub.add_parser(k,help=desc)
+    for k,desc in [('init','首次建库；相同批次幂等'),('build','重建当前交付视图'),('backup','新建并校验备份'),('queue','显示待核验事项')]:sub.add_parser(k,help=desc)
+    v=sub.add_parser('verify',help='校验数据库、归档索引和事件（加 --full 全量解压核对原件哈希）');v.add_argument('--full',action='store_true')
+    m=sub.add_parser('migrate',help='将旧版内嵌原件账本无损迁移至外部原件库新副本（不覆盖原文件）');m.add_argument('dest')
     a=sub.add_parser('import',help='追加 research-1 记录包或受支持的旧版正式记录');a.add_argument('file')
     a=sub.add_parser('scan',help='导入新期公司、行业表；不改研究池');a.add_argument('folder');a.add_argument('period');a.add_argument('cut');a.add_argument('--revision',action='store_true')
     a=sub.add_parser('prices',help='导入未复权价格和股本的完整对照截面');a.add_argument('file');a.add_argument('quote_day');a.add_argument('cut');a.add_argument('--revision',action='store_true')
@@ -147,6 +149,9 @@ def main():
     args=parser.parse_args();cmd=args.cmd
     if cmd=='backup':print(backup());return
     if cmd=='restore':print(backup(args.file,args.dest));return
+    if cmd=='migrate':
+        dst,n_blobs,old_sz,new_sz=migrate_cas(DB,args.dest)
+        print(f'迁移完成：{dst}（原件 {n_blobs} 项已转外部原件库，数据库 {old_sz/1024:.1f} KiB -> {new_sz/1024:.1f} KiB）');return
     if cmd=='import':print('新增事件 / 变动前备份：',apply_file(args.file));return
     if cmd in ('scan','report','prices','init') and DB.is_file():print('变动前备份',backup())
     with open_db(create=cmd=='init') as db:
@@ -155,7 +160,9 @@ def main():
         if cmd=='prices':print('新增价格截面',priceset(db,args.file,args.quote_day,args.cut,args.revision))
         if cmd=='report':
             b=Path(args.file).read_bytes();b.decode('utf-8-sig');print('新增文档',stash(db,'报告',args.label,args.cut,Path(args.file).name,b,args.revision))
-        if cmd=='verify':print('完整性通过，事件数',verify(db));return
+        if cmd=='verify':
+            cnt=verify(db,full=args.full)
+            print(('完整性通过（含全量原件哈希），事件数' if args.full else '完整性通过，事件数'),cnt);return
         if cmd=='extract':
             r=db.execute('select * from source where seq=?',(args.seq,)).fetchone();require(r,'不存在该批次');b=raw(db,r['digest'])
             with Path(args.file).open('xb') as f:f.write(b)

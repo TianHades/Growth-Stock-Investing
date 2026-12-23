@@ -441,6 +441,45 @@ with ledger.open_db(create=True) as db:
         self.assertIn("'=SUM(A1)", out)
         self.assertIn("'@cmd", out)
 
+    def test_07_external_cas_and_legacy_migration(self):
+        import zlib
+        self._run("init")
+        self._run("import", DEMO)
+        # 归档原件写入外部原件库，SQLite blob.raw 仅存空占位，verify 与 verify --full 均通过
+        cas_files = list((self.home / "资料库" / "原件库").rglob("*.zlib"))
+        self.assertEqual(len(cas_files), 1)
+        with closing(sqlite3.connect(str(self.home / "资料库" / "投研.sqlite3"))) as db:
+            self.assertEqual(db.execute("SELECT sum(length(raw)) FROM blob").fetchone()[0], 0)
+        self.assertIn("完整性通过，事件数 7", self._run("verify").stdout)
+        self.assertIn("全量原件哈希", self._run("verify", "--full").stdout)
+        # 异地 restore 自动镜像外部原件库
+        other = self.scratch / "restored" / "copy.sqlite3"
+        backed = Path(self._run("backup").stdout.strip().splitlines()[-1])
+        self._run("restore", backed, other)
+        self.assertEqual(len(list((other.parent / "原件库").rglob("*.zlib"))), 1)
+        with ledger.open_db(other) as db:
+            self.assertEqual(ledger.verify(db, full=True), 7)
+        # 旧版内嵌 blob 数据库仍可读，且可无损迁移至外部 CAS
+        legacy_home = self._new_home("legacy")
+        legacy_db = legacy_home / "资料库" / "投研.sqlite3"
+        payload = b"legacy inline original bytes " * 500
+        uid = ledger.sha(payload)
+        with ledger.open_db(legacy_db, create=True) as db:
+            db.execute("INSERT INTO blob VALUES(?, ?)", (uid, zlib.compress(payload, 6)))
+            db.execute(
+                "INSERT INTO source(kind,period,cut,label,digest,logged) VALUES(?,?,?,?,?,?)",
+                ("报告", "旧稿", "2026-03-01", "old.md", uid, ledger.now()),
+            )
+            self.assertEqual(ledger.raw(db, uid), payload)
+            self.assertEqual(ledger.verify(db, full=True), 0)
+        migrated = self.scratch / "migrated" / "投研.sqlite3"
+        proc = self._run("migrate", migrated, home=legacy_home)
+        self.assertIn("迁移完成", proc.stdout)
+        with ledger.open_db(migrated) as db:
+            self.assertEqual(ledger.raw(db, uid), payload)
+            self.assertEqual(ledger.verify(db, full=True), 0)
+            self.assertEqual(db.execute("SELECT length(raw) FROM blob WHERE digest=?", (uid,)).fetchone()[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
