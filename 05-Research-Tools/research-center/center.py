@@ -79,17 +79,19 @@ def handoff(data):
     by={e['id']:e for e in data['log']};last=[by[i] for i in data['last']];tasks=[by[i] for i in data['pending']]
     groups=Counter(e['stage'] for e in last if e['kind']=='研究池');w=sum(e['amount'] for e in last if e['kind']=='模拟决策')
     lines=['# 投研中心 · 从这里接着做','',f"资料视图截至 {data['asof']}；最近入库 {data['logged']}；共 {len(by)} 条事件。只读交接稿，由账本生成，不在此手改。",'',
-           '**约定**：原则初选 → 主动研究 → 同业比较 → 证伪与逐步排除 → 少数模拟持有。禁止用行业排名代替公司研究，禁止自动交易。','',
+           '**约定**：原则初选 → 主动研究 → 同业比较 → 证伪与逐步排除 → 核心候选（纯投研，不管仓位）。禁止用行业排名代替公司研究，禁止代管仓位或自动交易。','',
            '1. 新对话先读本页、README 与最近的公司记录。检查落款日期；旧观点不等于今日观点。',
            '2. 优先处理到期事项。查原始公告与一个独立来源，先结算上次判断，再另记本次变动；证据不足写待核。',
            '3. 用「新增记录」生成记录包，或按 README 的字段规则编写，追加后重读本页。不得直接编辑数据库或派生表。历史重建不能算作事前预测。','',
            '## 覆盖与状态','']
     for f in data['frames']:lines.append(f"- {f['period']} | 资料截点 {f['cut']} | 可比 {f['n']} / 文件记录 {f['total']}；行业分母见归档的扫描口径。")
-    lines+=['- '+'，'.join(f'{k} {groups[k]}' for k in POOL),f'- 模拟目标合计 {w:g}%；预留现金 {100-w:g}%。仅为研究假设，不代表成交。']
+    lines+=['- '+'，'.join(f'{k} {groups[k]}' for k in POOL if k!='模拟持有' or groups[k]>0),
+            (f'- 历史兼容模拟目标合计 {w:g}%；预留现金 {100-w:g}%。仅为研究假设，不代表成交。' if w>0 else '- 定位：纯基本面投研（不管仓位；不分配仓位权重，历史兼容模拟目标合计 0%）。')]
     if data['priceDay']:lines.append('- 最近一期价格测算：'+data['priceDay']+' 收盘，并非实时行情。')
     lines+=['','## 优先研究的公司','']
-    for e in last:
-        if e['kind']=='研究池' and e['stage'] in ('重点','核心候选','模拟持有'):lines.append(f"- **{e['name']} {e['key']}**（{e['stage']}）：{e['summary']}")
+    order={'核心候选':0,'重点':1,'模拟持有':2}
+    for e in sorted([x for x in last if x['kind']=='研究池' and x['stage'] in order],key=lambda x:order[x['stage']]):
+        lines.append(f"- **{e['name']} {e['key']}**（{e['stage']}）：{e['summary']}")
     lines+=['','## 产业假说及反证','']
     for e in last:
         if e['kind']=='产业判断':lines+=['- **'+e['name']+'**：'+e['summary']+' 反证：'+e['risk']]

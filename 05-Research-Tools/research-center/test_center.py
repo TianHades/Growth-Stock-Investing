@@ -148,7 +148,8 @@ with ledger.open_db(create=True) as db:
         self.assertIn("事件 0", proc.stdout)
         handoff = (empty / "接续研究.md").read_text(encoding="utf-8")
         self.assertIn("共 0 条事件", handoff)
-        self.assertIn("模拟目标合计 0%；预留现金 100%", handoff)
+        self.assertIn("纯基本面投研（不管仓位", handoff)
+        self.assertIn("模拟目标合计 0%", handoff)
 
     def test_03_demo_import_verify_queue_backup_asof_and_exports(self):
         self._run("init")
