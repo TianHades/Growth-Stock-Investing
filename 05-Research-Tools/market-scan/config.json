@@ -1,0 +1,18 @@
+{
+  "version": "1.0.0",
+  "snapshot": "2026-12-21",
+  "local_data": ".",
+  "master": "cache/master.parquet",
+  "meta": "cache/meta.parquet",
+  "inputs_dir": "inputs",
+  "batches": {
+    "2026Q2": {"report_date": "2026-06-30", "cutoff": "2026-08-31"},
+    "2026Q3": {"report_date": "2026-09-30", "cutoff": "2026-10-31"}
+  },
+  "alias": {},
+  "growth_threshold": 0.15,
+  "small_sample_n": 10,
+  "financial_sectors": ["银行", "非银行金融", "保险", "证券", "多元金融", "互联网金融", "金融服务", "期货"],
+  "qoq_previous": {"2026Q3": "2026Q2"},
+  "round_digits": 6
+}

@@ -1,0 +1,368 @@
+"""投研中心公开版冒烟测试：只使用标准库，所有运行产物都在临时目录。"""
+from __future__ import annotations
+
+import copy
+import csv
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from collections import Counter
+from contextlib import closing
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parent
+DEMO = ROOT / "examples" / "demo_pack.json"
+sys.path.insert(0, str(ROOT))
+import ledger  # noqa: E402  只用于纯校验和摘要，不打开默认数据库
+
+
+class CenterSmokeTest(unittest.TestCase):
+    maxDiff = None
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="research-center-test-")
+        self.addCleanup(tmp.cleanup)
+        self.scratch = Path(tmp.name)
+        self.home = self._new_home("home")
+
+    def _new_home(self, name):
+        home = self.scratch / name
+        home.mkdir()
+        # BASE 指向临时 home；导出仍能读到只读的界面模板。
+        shutil.copyfile(ROOT / "界面.template", home / "界面.template")
+        return home
+
+    def _env(self, home):
+        env = os.environ.copy()
+        env["RESEARCH_CENTER_HOME"] = str(home)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        return env
+
+    def _run(self, *args, home=None, check=True):
+        home = home or self.home
+        proc = subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", str(ROOT / "center.py"), *map(str, args)],
+            cwd=str(home), env=self._env(home), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", timeout=45,
+        )
+        if check and proc.returncode != 0:
+            self.fail(f"center.py {' '.join(map(str, args))} 失败：{proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        return proc
+
+    def _run_python(self, code, home=None, check=True):
+        home = home or self.home
+        bootstrap = f"import sys\nsys.path.insert(0, {json.dumps(str(ROOT))})\n"
+        proc = subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", "-c", bootstrap + code],
+            cwd=str(home), env=self._env(home), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", timeout=45,
+        )
+        if check and proc.returncode != 0:
+            self.fail(f"内置脚本失败：{proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        return proc
+
+    def _db(self, home=None):
+        return sqlite3.connect(str((home or self.home) / "资料库" / "投研.sqlite3"))
+
+    def _counts(self, home=None):
+        with closing(self._db(home)) as db:
+            return tuple(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in ("event", "blob", "source"))
+
+    def _events(self, home=None):
+        with closing(self._db(home)) as db:
+            rows = db.execute("SELECT uid,logged,body FROM event ORDER BY seq").fetchall()
+        return [dict(json.loads(body), id=uid, logged=logged) for uid, logged, body in rows]
+
+    def _csv(self, path):
+        with Path(path).open("r", encoding="utf-8-sig", newline="") as handle:
+            return list(csv.DictReader(handle))
+
+    def test_01_init_builds_minimal_append_only_ledger(self):
+        proc = self._run("init")
+        self.assertIn("新事件 1", proc.stdout)
+        self.assertIn("初始备份", proc.stdout)
+        self.assertTrue((self.home / "资料库" / "投研.sqlite3").is_file())
+
+        with closing(self._db()) as db:
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual({row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'") if not row[0].startswith("sqlite_")}, {"blob", "event", "source"})
+            self.assertEqual({row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}, {
+                "event_update", "event_delete", "blob_update", "blob_delete", "source_update", "source_delete",
+            })
+        self.assertEqual(self._counts(), (1, 0, 0))
+        events = self._events()
+        self.assertEqual(len(events), 1)
+        self.assertEqual((events[0]["kind"], events[0]["key"]), ("经验", "方法"))
+        self.assertIn("通用方法记录", events[0]["summary"])
+        self.assertIn("不是投资判断", events[0]["summary"])
+        self.assertNotIn("虚构示例研究员", events[0]["author"])
+        self.assertTrue((self.home / "投研中心.html").is_file())
+        self.assertTrue((self.home / "接续研究.md").is_file())
+
+        again = self._run("init")
+        self.assertIn("新事件 0", again.stdout)
+        self.assertEqual(self._counts(), (1, 0, 0))
+        verify = self._run("verify")
+        self.assertIn("完整性通过，事件数 1", verify.stdout)
+        queue = self._run("queue")
+        self.assertEqual(queue.stdout.strip(), "")
+
+    def test_02_empty_ledger_supports_append_verify_selection_and_export(self):
+        empty = self._new_home("empty")
+        code = """
+import json
+import ledger, center
+with ledger.open_db(create=True) as db:
+    added = ledger.append(db, [])
+    checked = ledger.verify(db)
+    data = center.selection(db)
+    print(json.dumps({"added": added, "checked": checked, "events": len(data["log"])}))
+    center.export(data)
+"""
+        proc = self._run_python(code, home=empty)
+        first = json.loads(proc.stdout.splitlines()[0])
+        self.assertEqual(first, {"added": 0, "checked": 0, "events": 0})
+        self.assertEqual(self._counts(empty), (0, 0, 0))
+        out = empty / "导出"
+        expected_csv = {"全部历史.csv", "研究池.csv", "核验清单.csv", "模拟目标.csv", "复核与经验.csv", "预测版本.csv", "预测误差.csv", "批次索引.csv", "初选迁移演练.csv"}
+        self.assertEqual({p.name for p in out.iterdir()}, expected_csv | {"事件.jsonl"})
+        for name in expected_csv:
+            self.assertEqual(self._csv(out / name), [], f"空库的 {name} 应只有表头")
+        self.assertEqual((out / "事件.jsonl").read_text(encoding="utf-8"), "")
+        html = (empty / "投研中心.html").read_text(encoding="utf-8")
+        self.assertIn("<title>投研中心 · 只追加研究台账</title>", html)
+        self.assertNotIn("/*BUNDLE*/", html)
+        self.assertIn('"log":[]', html)
+        self.assertIn('"sources":[]', html)
+        self.assertIn("事件 0", proc.stdout)
+        handoff = (empty / "接续研究.md").read_text(encoding="utf-8")
+        self.assertIn("共 0 条事件", handoff)
+        self.assertIn("模拟目标合计 0%；预留现金 100%", handoff)
+
+    def test_03_demo_import_verify_queue_backup_asof_and_exports(self):
+        self._run("init")
+        proc = self._run("import", DEMO)
+        self.assertIn("新增事件", proc.stdout)
+        self.assertIn("(6,", proc.stdout)
+        self.assertEqual(self._counts(), (7, 1, 1))
+        events = self._events()
+        self.assertEqual(events[0]["kind"], "经验")
+        self.assertEqual(Counter(e["kind"] for e in events), Counter({"经验": 1, "研究池": 1, "产业判断": 1, "预测": 1, "核验任务": 1, "模拟决策": 1, "复核": 1}))
+        forecast, review = events[3], events[6]
+        self.assertEqual((forecast["kind"], review["kind"]), ("预测", "复核"))
+        self.assertEqual(review["target"], forecast["id"])
+        self.assertEqual((forecast["base"], forecast["low"], forecast["high"]), (10.0, 9.0, 15.0))
+        self.assertTrue(all("虚构示例" in value for item in json.loads(DEMO.read_text(encoding="utf-8"))["items"] for key, value in item.items() if isinstance(value, str) and key not in {"kind", "key", "stage", "unit", "date", "pub", "due", "target"}))
+
+        verify = self._run("verify")
+        self.assertIn("完整性通过，事件数 7", verify.stdout)
+
+        # 同一包重放不重复记账，也不覆盖旧事件。
+        again = self._run("import", DEMO)
+        self.assertIn("(0,", again.stdout)
+        self.assertEqual(self._counts(), (7, 1, 1))
+        self.assertIn("完整性通过，事件数 7", self._run("verify").stdout)
+
+        queue = self._run("queue").stdout.strip().splitlines()
+        pending = [json.loads(line) for line in queue]
+        self.assertEqual(len(pending), 4)
+        self.assertEqual([e["kind"] for e in pending], ["研究池", "核验任务", "产业判断", "模拟决策"])
+        self.assertEqual([e["due"] for e in pending], ["2026-04-30", "2026-04-30", "2026-05-15", "2026-05-20"])
+        self.assertNotIn(review["id"], [e["id"] for e in pending])
+
+        backup_dir = self.home / "资料库" / "备份"
+        before_backups = sorted(backup_dir.glob("投研_*.sqlite3"))
+        self.assertGreaterEqual(len(before_backups), 1)
+        backed = Path(self._run("backup").stdout.strip().splitlines()[-1])
+        self.assertTrue(backed.is_file())
+        self.assertEqual(backed.parent, backup_dir)
+        self.assertEqual(len(list(backup_dir.glob("投研_*.sqlite3"))), len(before_backups) + 1)
+        with closing(sqlite3.connect(str(backed))) as backup_db:
+            self.assertEqual(backup_db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(backup_db.execute("SELECT count(*) FROM event").fetchone()[0], 7)
+
+        built = self._run("build")
+        self.assertIn("事件 7", built.stdout)
+        self.assertIn("待核 4", built.stdout)
+        self.assertIn("公司 1", built.stdout)
+        out = self.home / "导出"
+        expected = {"全部历史.csv", "研究池.csv", "核验清单.csv", "模拟目标.csv", "复核与经验.csv", "预测版本.csv", "预测误差.csv", "批次索引.csv", "初选迁移演练.csv"}
+        self.assertEqual({p.name for p in out.iterdir()}, expected | {"事件.jsonl"})
+        self.assertEqual(len(self._csv(out / "全部历史.csv")), 7)
+        pool = self._csv(out / "研究池.csv")
+        self.assertEqual(len(pool), 1)
+        self.assertEqual((pool[0]["key"], pool[0]["stage"]), ("000000", "重点"))
+        self.assertIn("虚构示例", pool[0]["name"])
+        self.assertEqual(len(self._csv(out / "核验清单.csv")), 4)
+        targets = self._csv(out / "模拟目标.csv")
+        self.assertEqual(len(targets), 1)
+        self.assertEqual((float(targets[0]["amount"]), targets[0]["unit"]), (0.0, "%"))
+        self.assertIn("备选方案甲", targets[0]["peer"])
+        versions = self._csv(out / "预测版本.csv")
+        self.assertEqual(len(versions), 1)
+        self.assertEqual((float(versions[0]["amount"]), float(versions[0]["low"]), float(versions[0]["high"]), float(versions[0]["base"])), (12.0, 9.0, 15.0, 10.0))
+        self.assertEqual((versions[0]["previous"], versions[0]["change"]), ("", ""))
+        scores = self._csv(out / "预测误差.csv")
+        self.assertEqual(len(scores), 1)
+        score = scores[0]
+        self.assertEqual((score["result"], float(score["forecast"]), float(score["actual"])), ("兑现", 12.0, 12.0))
+        self.assertEqual((float(score["error"]), float(score["abs_error"])), (0.0, 0.0))
+        self.assertEqual((float(score["baseline"]), float(score["base_error"]), int(score["in_range"])), (10.0, 2.0, 1))
+        history = [json.loads(line) for line in (out / "事件.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(history), 7)
+        for event in history:
+            body = {key: event[key] for key in ledger.FIELDS if key in event}
+            self.assertEqual(ledger.sha(ledger.canonical(body).encode("utf-8")), event["id"])
+        self.assertEqual(len(self._csv(out / "批次索引.csv")), 1)
+        self.assertEqual(self._csv(out / "初选迁移演练.csv"), [])
+
+        html = (self.home / "投研中心.html").read_text(encoding="utf-8")
+        self.assertIn("<title>投研中心 · 只追加研究台账</title>", html)
+        self.assertNotIn("/*BUNDLE*/", html)
+        self.assertIn("示例科技（虚构示例）", html)
+        self.assertIn("行业:示例行业", html)
+        handoff = (self.home / "接续研究.md").read_text(encoding="utf-8")
+        self.assertIn("共 7 条事件", handoff)
+        self.assertIn("示例科技（虚构示例）", handoff)
+        self.assertIn("2026-04-30", handoff)
+
+        # 按资料日回看，生成独立目录，不改当前入口。
+        current_html = html
+        self._run("asof", "2026-04-30")
+        asof = self.home / "回看" / "2026-04-30_资料口径"
+        self.assertTrue((asof / "投研中心.html").is_file())
+        self.assertTrue((asof / "接续研究.md").is_file())
+        self.assertEqual(len(self._csv(asof / "导出" / "全部历史.csv")), 5)
+        self.assertEqual(len(self._csv(asof / "导出" / "核验清单.csv")), 5)
+        self.assertEqual(len(self._csv(asof / "导出" / "预测误差.csv")), 1)
+        self.assertEqual(float(self._csv(asof / "导出" / "预测误差.csv")[0]["forecast"]), 12.0)
+        self.assertEqual((self.home / "投研中心.html").read_text(encoding="utf-8"), current_html)
+
+    def test_04_append_only_triggers_reject_update_and_delete(self):
+        self._run("init")
+        self._run("import", DEMO)
+        before = self._counts()
+        self.assertEqual(before, (7, 1, 1))
+        with closing(self._db()) as db:
+            triggers = dict(db.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger'").fetchall())
+            self.assertEqual(len(triggers), 6)
+            self.assertTrue(all("raise(abort" in sql.lower() and "只追加" in sql for sql in triggers.values()))
+            changes = {
+                "event": ("body", "'篡改'"),
+                "blob": ("raw", "x'00'"),
+                "source": ("label", "'篡改'"),
+            }
+            for table, (column, value) in changes.items():
+                for verb, assignment in (("UPDATE", f"{column}={value}"), ("DELETE", "")):
+                    sql = f"{verb} {table} SET {assignment} WHERE rowid=(SELECT min(rowid) FROM {table})" if verb == "UPDATE" else f"DELETE FROM {table} WHERE rowid=(SELECT min(rowid) FROM {table})"
+                    with self.subTest(table=table, action=verb):
+                        with self.assertRaises(sqlite3.IntegrityError) as caught:
+                            db.execute(sql)
+                        db.rollback()
+                        self.assertIn("只追加", str(caught.exception))
+        self.assertEqual(self._counts(), before)
+        self.assertIn("完整性通过，事件数 7", self._run("verify").stdout)
+
+    def test_05_review_reference_and_outcome_rules(self):
+        pack = json.loads(DEMO.read_text(encoding="utf-8"))
+        items = pack["items"]
+        by = {}
+        for event in items:
+            ledger.validate(event, by)
+            by[ledger.sha(ledger.canonical(event).encode("utf-8"))] = event
+        forecast, review = items[2], items[-1]
+        self.assertEqual(review["target"], ledger.sha(ledger.canonical(forecast).encode("utf-8")))
+        self.assertIn("虚构示例", review["summary"])
+
+        def rejects(change, fragment):
+            candidate = copy.deepcopy(review)
+            change(candidate)
+            with self.assertRaises(ValueError) as caught:
+                ledger.validate(candidate, by)
+            self.assertIn(fragment, str(caught.exception))
+
+        rejects(lambda e: e.update(target="f" * 64), "复核须引用本对象的在先任务或预测完整ID")
+        rejects(lambda e: e.pop("target"), "复核须引用本对象的在先任务或预测完整ID")
+        rejects(lambda e: e.update(key="方法"), "复核须引用本对象的在先任务或预测完整ID")
+        rejects(lambda e: e.update(date="2026-03-09", pub="2026-03-09"), "复核须引用本对象的在先任务或预测完整ID")
+        rejects(lambda e: e.update(stage="完成"), "请选择复核结果")
+
+        for stage in ("延后", "无法核实", "部分兑现"):
+            with self.subTest(open_stage=stage, missing="due"):
+                rejects(lambda e, s=stage: e.update(stage=s), "未结事项须设下一次核查")
+            with self.subTest(open_stage=stage, missing="risk"):
+                def open_without_risk(e, s=stage):
+                    e["stage"] = s
+                    e["due"] = "2026-08-31"
+                    e.pop("risk")
+                rejects(open_without_risk, "未结事项须设下一次核查")
+            valid_open = copy.deepcopy(review)
+            valid_open.update(stage=stage, due="2026-08-31")
+            ledger.validate(valid_open, by)
+            rejects(lambda e, s=stage: e.update(stage=s, due="2026-06-30"), "核验日须在判断日之后")
+
+        for stage in ("兑现", "证伪", "撤销"):
+            with self.subTest(closed_stage=stage):
+                rejects(lambda e, s=stage: e.update(stage=s, due="2026-08-31"), "已结事项不设下次日期；请另建新任务")
+
+        for stage in ("兑现", "证伪"):
+            with self.subTest(actual_stage=stage, mismatch="unit"):
+                rejects(lambda e, s=stage: e.update(stage=s, unit="元"), "对照预测请填实际值并保持单位一致")
+            with self.subTest(actual_stage=stage, missing="amount"):
+                rejects(lambda e, s=stage: (e.update(stage=s), e.pop("amount")), "对照预测请填实际值并保持单位一致")
+
+        withdrawn = copy.deepcopy(review)
+        withdrawn.update(stage="撤销")
+        withdrawn.pop("amount")
+        withdrawn.pop("unit")
+        ledger.validate(withdrawn, by)
+
+        def fact_with_target(e):
+            e["kind"] = "事实"
+            for key in ("stage", "due", "risk", "amount", "unit"):
+                e.pop(key, None)
+        rejects(fact_with_target, "目标ID只用于复核")
+
+        # 先用未结复核保留 due，再由后一条复核指向它；最终追溯到原预测。
+        first = copy.deepcopy(review)
+        first.update(stage="部分兑现", date="2026-06-15", pub="2026-06-15", due="2026-06-30")
+        ledger.validate(first, by)
+        first_id = ledger.sha(ledger.canonical(first).encode("utf-8"))
+        with_chain = dict(by)
+        with_chain[first_id] = first
+        second = copy.deepcopy(review)
+        second.update(target=first_id, date="2026-07-10", pub="2026-07-10", stage="兑现")
+        ledger.validate(second, with_chain)
+        bad_second = copy.deepcopy(second)
+        bad_second["unit"] = "元"
+        with self.assertRaises(ValueError) as caught:
+            ledger.validate(bad_second, with_chain)
+        self.assertIn("对照预测请填实际值并保持单位一致", str(caught.exception))
+
+        # 经真实导入路径提交无效复核：整批拒绝、事件数不变、账本仍可校验。
+        self._run("init")
+        self._run("import", DEMO)
+        bad_pack = copy.deepcopy(pack)
+        bad_pack["items"][-1]["target"] = "0" * 64
+        bad_file = self.scratch / "bad_review.json"
+        bad_file.write_text(json.dumps(bad_pack, ensure_ascii=False), encoding="utf-8")
+        proc = self._run("import", bad_file, check=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("复核须引用本对象的在先任务或预测完整ID", proc.stdout + proc.stderr)
+        self.assertEqual(self._counts(), (7, 1, 1))
+        self.assertIn("完整性通过，事件数 7", self._run("verify").stdout)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

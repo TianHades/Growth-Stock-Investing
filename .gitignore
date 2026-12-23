@@ -1,0 +1,65 @@
+# Python 缓存与构建产物
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.venv/
+venv/
+env/
+
+# 本地数据、行情、财务快照与大文件（严禁提交至公开仓库）
+data/
+cache/
+output/
+results/
+daily/
+factors/
+reports/
+*.parquet
+*.npy
+*.npz
+*.feather
+*.h5
+*.hdf5
+
+# 研究台账运行库、备份、导出与私有研究产物
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+*.db
+*.lock
+05-Research-Tools/research-center/资料库/
+05-Research-Tools/research-center/导出/
+05-Research-Tools/research-center/回看/
+05-Research-Tools/research-center/投研中心.html
+05-Research-Tools/research-center/接续研究.md
+
+# 本地私有模型、打包文件与临时办公文档
+*.xlsx
+*.xls
+*.docx
+*.pdf
+*.zip
+~$*
+*.tmp
+*.bak
+*.log
+
+# 凭据与本地环境配置
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.crt
+
+# 操作系统与编辑器文件
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
