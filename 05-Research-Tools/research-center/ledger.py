@@ -93,6 +93,7 @@ def validate(e,allids):
         require(e.get('risk') and e.get('due'),'须有可反驳条件和下次核验日')
     if kind=='复核':
         ref=allids.get(e.get('target'));require(ref and ref.get('due') and ref['key']==e['key'] and ref['date']<=e['date'],'复核须引用本对象的在先任务或预测完整ID')
+        require(not any(x['kind']=='复核' and x.get('target')==e['target'] for x in allids.values()),'该记录已有复核，请勿重复复核；未结事项请引用最新一条复核ID')
         while ref['kind']=='复核':ref=allids[ref['target']]
         require(e.get('stage') in ('兑现','证伪','延后','无法核实','部分兑现','撤销'),'请选择复核结果')
         if e['stage'] in ('延后','无法核实','部分兑现'):require(e.get('due') and e.get('risk'),'未结事项须设下一次核查')
@@ -119,35 +120,69 @@ def view(log):
 
 def scored(log):
     last,_=view(log);out=[];reviews={e['target']:e for e in last if e['kind']=='复核'}
+    direct={};series={}
     for e in log:
         if e['kind']!='预测':continue
         r=reviews.get(e['id'])
         while r and r['id'] in reviews:r=reviews[r['id']]
-        final=r and r['stage'] in ('兑现','证伪')
-        actual=r['amount'] if final else None
+        direct[e['id']]=r
+        if r and r['stage'] in ('兑现','证伪'):
+            series[(e['key'],e['topic'],e['unit'])]=(r['amount'],r['date'])
+    for e in log:
+        if e['kind']!='预测':continue
+        r=direct[e['id']]
+        if r and r['stage'] in ('兑现','证伪'):
+            final,actual,result,rdate=True,r['amount'],r['stage'],r['date']
+        elif r and r['stage']=='撤销':
+            final,actual,result,rdate=False,None,'撤销',r['date']
+        elif (e['key'],e['topic'],e['unit']) in series:
+            actual,rdate=series[(e['key'],e['topic'],e['unit'])]
+            final,result=True,'同口径已结算'
+        else:
+            final,actual,result,rdate=False,None,(r['stage'] if r else '未结算'),(r['date'] if r else None)
         out.append(dict(id=e['id'],key=e['key'],name=e['name'],topic=e['topic'],date=e['date'],logged=e['logged'],
-          author=e['author'],unit=e['unit'],forecast=e['amount'],actual=actual,result=r['stage'] if r else '未结算',
-          review_date=r['date'] if r else None,error=round(actual-e['amount'],6) if final else None,
+          author=e['author'],unit=e['unit'],forecast=e['amount'],actual=actual,result=result,
+          review_date=rdate,error=round(actual-e['amount'],6) if final else None,
           abs_error=round(abs(actual-e['amount']),6) if final else None,baseline=e.get('base'),
           base_error=round(abs(actual-e['base']),6) if final and 'base' in e else None,
           in_range=int(e['low']<=actual<=e['high']) if final and 'low' in e else None))
     return out
+def check_state(log):
+    pools={};targets={}
+    ordered=sorted(log,key=lambda r:(r['date'],r['seq']))
+    i=0;n=len(ordered)
+    while i<n:
+        dt=ordered[i]['date']
+        while i<n and ordered[i]['date']==dt:
+            e=ordered[i];i+=1
+            if e['kind']=='研究池':pools[e['key']]=e['stage']
+            elif e['kind']=='模拟决策':targets[e['key']]=e['amount']
+        require(sum(targets.values())<=100+1e-6,'模拟目标总权重超过100%，请先下调旧目标')
+        for k,amt in targets.items():
+            require(k in pools,'模拟决策对象须先加入研究池：'+k)
+            if amt>0:
+                require(pools[k]!='已排除','已排除标的须先将模拟目标归零：'+k)
+                require(pools[k] in ('核心候选','模拟持有'),'非零模拟目标仅允许用于核心候选或模拟持有状态：'+k)
+        for k,st in pools.items():
+            if st=='模拟持有':require(targets.get(k,0)>0,'研究池标为模拟持有须对应非零模拟目标：'+k)
 def append(db,items):
-    log=events(db);by={e['id']:e for e in log};count=0
+    log=events(db);by={e['id']:e for e in log};pending=[]
+    next_seq=max((e['seq'] for e in log),default=0)
     for item in items:
         require(isinstance(item,dict),'每条记录须为对象')
         e={k:(v.strip() if isinstance(v,str) else v) for k,v in item.items() if v not in ('',None)}
-        validate(e,by);body=canonical(e);uid=sha(body.encode())
+        body=canonical(e);uid=sha(body.encode())
         if uid in by:continue
+        validate(e,by)
         if e['kind']=='预测':
             require(all(x.get('unit')==e['unit'] for x in by.values() if slot(x)==slot(e)),'同一预测序列不能更换单位')
-        stamp=now();seq=db.execute('insert into event(uid,logged,body) values(?,?,?)',(uid,stamp,body)).lastrowid
-        by[uid]={**e,'id':uid,'seq':seq,'logged':stamp};count+=1
-    targets={}
-    for e in sorted(by.values(),key=lambda r:(r['date'],r['seq'])):
-        if e['kind']=='模拟决策':
-            targets[e['key']]=e['amount'];require(sum(targets.values())<=100+1e-6,'模拟目标总权重超过100%，请先下调旧目标')
-    return count
+        next_seq+=1;stamp=now()
+        by[uid]={**e,'id':uid,'seq':next_seq,'logged':stamp}
+        pending.append((uid,stamp,body))
+    check_state(by.values())
+    for uid,stamp,body in pending:
+        db.execute('insert into event(uid,logged,body) values(?,?,?)',(uid,stamp,body))
+    return len(pending)
 
 def import_events(db,b,label):
     pack=json.loads(b.decode('utf-8-sig'));items=[]
@@ -187,7 +222,14 @@ def snapshot(db,directory,period,cut,revision=False):
     cnt=Counter(r['sector'] for r in firms if r['status']=='可比')
     require(cnt and cnt==Counter({r['sector']:int(r['n']) for r in sects}),'请逐行业勾稽公司分母与行业样本数')
     for label,content in [('公司.csv',a),('行业.csv',b)]:stash(db,label,period,cut,period+'/'+label,content,revision)
-    obj=canonical(dict(period=period,cut=cut,raw=[sha(a),sha(b)],companies=firms,sectors=sects)).encode()
+    meta={}
+    mp=p/'manifest.json'
+    if mp.exists():
+        try:
+            m=json.loads(mp.read_text(encoding='utf-8'))
+            if isinstance(m.get('config'),dict) and 'growth_threshold' in m['config']:meta['growth_threshold']=float(m['config']['growth_threshold'])
+        except Exception:pass
+    obj=canonical(dict(period=period,cut=cut,raw=[sha(a),sha(b)],companies=firms,sectors=sects,**meta)).encode()
     return stash(db,'全市场',period,cut,period+' 行业与公司',obj,revision)
 
 def verify(db):
@@ -196,7 +238,8 @@ def verify(db):
     require(db.execute("select count(*) from sqlite_master where type='trigger'").fetchone()[0]>=6,'缺少只追加保护')
     seen={}
     for r in db.execute('select * from event order by seq'):
-        e=json.loads(r['body']);validate(e,seen);require(sha(canonical(e).encode())==r['uid'],'事件校验失败');seen[r['uid']]=e
+        e=json.loads(r['body']);validate(e,seen);require(sha(canonical(e).encode())==r['uid'],'事件校验失败');seen[r['uid']]={**e,'id':r['uid'],'seq':r['seq'],'logged':r['logged']}
+    check_state(seen.values())
     for s in db.execute('select * from source'):
         b=raw(db,s['digest'])
         if s['kind']=='全市场':

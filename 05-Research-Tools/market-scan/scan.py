@@ -45,7 +45,8 @@ HERE = Path(__file__).resolve().parent
 DATA_ROOT = Path(os.environ.get("GSI_DATA_DIR") or HERE / "data").expanduser()
 OUTPUT_ROOT = Path(os.environ.get("GSI_OUTPUT_DIR") or DATA_ROOT).expanduser()
 CONFIG_PATH = HERE / "config.json"
-CODE_VERSION = "1.0.0"
+CODE_VERSION = "1.1.0"
+BSE_PREFIX = "920"
 
 REQUIRED_COMPANY = ["code", "name", "sector", "notice", "sales_yoy", "profit_better", "gross_delta",
                     "core", "revenue", "cash_better", "status"]
@@ -102,7 +103,7 @@ def quarter_label(date_str: str) -> str:
 
 
 def market_of(code: str) -> str:
-    if code.startswith("92"):
+    if code.startswith(BSE_PREFIX):
         return "北交所"
     if code.startswith("68"):
         return "科创板"
@@ -247,7 +248,7 @@ def build_universe(cfg: dict, store: Store, cutoff: str) -> pd.DataFrame:
     psec = profiles.dropna(subset=["em2016"]).set_index("code")["em2016"].to_dict()
     pname = profiles.dropna(subset=["SECURITY_NAME_ABBR"]).set_index("code")["SECURITY_NAME_ABBR"].to_dict()
     api_name = {}
-    for cp in sorted(store.cache.glob("GINCOME_2026-*.parquet")):
+    for cp in sorted(store.cache.glob("GINCOME_*.parquet")):
         zz = pd.read_parquet(cp, columns=["SECUCODE", "SECURITY_NAME_ABBR"])
         for sc, nm in zip(zz["SECUCODE"].astype(str), zz["SECURITY_NAME_ABBR"]):
             if pd.notna(nm) and str(nm).strip() not in ("", "None", "nan"):
@@ -279,7 +280,7 @@ def build_universe(cfg: dict, store: Store, cutoff: str) -> pd.DataFrame:
 
     # BSE: only 920xxx current BSE stocks (exclude 81xxxx 定转, old 83xxxx transferred codes),
     # retain only those listed on/before cutoff. Do not drop by name: missing data != delisted.
-    bl = bse_list[bse_list["code"].str.startswith("920")].copy()
+    bl = bse_list[bse_list["code"].str.startswith(BSE_PREFIX)].copy()
     bj = bl.merge(profiles[["code", "SECURITY_NAME_ABBR", "em2016", "list_date"]]
                   .rename(columns={"list_date": "profile_list_date"}), on="code", how="left")
     bj["list_date"] = pd.to_datetime(bj.get("profile_list_date"), errors="coerce")
@@ -319,7 +320,7 @@ def compute_company(cfg: dict, store: Store, batch: str, bdef: dict, universe: p
     idx = comp.index
 
     inc_dates = [x for x in [cur, begin, prev, prev_begin] if x]
-    cash_dates = [cur, prev]
+    cash_dates = [x for x in [cur, begin, prev, prev_begin] if x]
 
     def _block(kind: str, d: str):
         z = store.table(kind, d)
@@ -361,13 +362,17 @@ def compute_company(cfg: dict, store: Store, batch: str, bdef: dict, universe: p
         gross = ((q_rev - q_cost) / q_rev).where(q_rev > 0)
         gross_prev = ((q_rev_prev - q_cost_prev) / q_rev_prev).where(q_rev_prev > 0)
     profit_better = pd.Series(np.where(q_core.notna() & q_core_prev.notna(),
-                                       (q_core > q_core_prev).astype(float), np.nan), index=idx)
+                                       ((q_core > 0) & (q_core > q_core_prev)).astype(float), np.nan), index=idx)
+    loss_narrowed = pd.Series(np.where(q_core.notna() & q_core_prev.notna(),
+                                       ((q_core <= 0) & (q_core > q_core_prev)).astype(float), np.nan), index=idx)
     both_better = pd.Series(np.where(sales_yoy.notna() & profit_better.notna(),
                                      ((sales_yoy >= growth_thr) & (profit_better == 1)).astype(float), np.nan), index=idx)
     profit_delta = q_core - q_core_prev
     cf_cur, cf_prev = comp[f"cf@{cur}"], comp[f"cf@{prev}"]
-    cash_better = pd.Series(np.where(cf_cur.notna() & cf_prev.notna(), (cf_cur > cf_prev).astype(float), np.nan), index=idx)
-    cash_delta = cf_cur - cf_prev
+    q_cf = dec(f"cf@{cur}", f"cf@{begin}" if begin else None)
+    q_cf_prev = dec(f"cf@{prev}", f"cf@{prev_begin}" if prev_begin else None)
+    cash_better = pd.Series(np.where(q_cf.notna() & q_cf_prev.notna(), (q_cf > q_cf_prev).astype(float), np.nan), index=idx)
+    cash_delta = q_cf - q_cf_prev
 
     # ---- org type / financial classification
     org = comp[f"org@{cur}"].copy()
@@ -387,7 +392,7 @@ def compute_company(cfg: dict, store: Store, batch: str, bdef: dict, universe: p
     gross_status[gross_cost_missing] = "缺营业成本"
     gross_status[gross_rev_bad & ~gross_cost_missing] = "营收非正"
 
-    cash_available = cf_cur.notna() & cf_prev.notna()
+    cash_available = q_cf.notna() & q_cf_prev.notna()
 
     # ---- news / revision dates
     notice_cols = [f"notice_inc@{d}" for d in inc_dates] + [f"notice_cf@{d}" for d in cash_dates]
@@ -411,6 +416,8 @@ def compute_company(cfg: dict, store: Store, batch: str, bdef: dict, universe: p
     arr_notice_late = notice_late.to_numpy(bool)
     arr_updated_after = updated_after.to_numpy(bool)
     arr_notice_na = notice_na.to_numpy(bool)
+    list_dt = pd.to_datetime(comp["list_date"], errors="coerce")
+    arr_listed_after_end = (list_dt > pd.Timestamp(cur)).fillna(False).to_numpy(bool)
     qr = q_rev.to_numpy(float)
     qrp = q_rev_prev.to_numpy(float)
     qc = q_core.to_numpy(float)
@@ -442,6 +449,8 @@ def compute_company(cfg: dict, store: Store, batch: str, bdef: dict, universe: p
             rs.append("截止日后更新(修订风险)")
         if arr_notice_na[i]:
             rs.append("公告日期缺失")
+        if arr_listed_after_end[i]:
+            rs.append("报告期末后上市(新股)")
         statuses.append("；".join(rs) if rs else "可比")
         ml = []
         for d in inc_dates:
@@ -506,8 +515,11 @@ def compute_company(cfg: dict, store: Store, batch: str, bdef: dict, universe: p
     out["revenue_prev"] = rnd(q_rev_prev / 1e8)
     out["core_prev"] = rnd(q_core_prev / 1e8)
     out["profit_delta"] = rnd(profit_delta / 1e8)
+    out["loss_narrowed"] = int_with_nan(loss_narrowed)
     out["gross"] = rnd(gross)
     out["gross_prev"] = rnd(gross_prev)
+    out["cash_q"] = rnd(q_cf / 1e8)
+    out["cash_q_prev"] = rnd(q_cf_prev / 1e8)
     out["cash_ytd"] = rnd(cf_cur / 1e8)
     out["cash_ytd_prev"] = rnd(cf_prev / 1e8)
     out["cash_delta"] = rnd(cash_delta / 1e8)
@@ -549,7 +561,7 @@ def _core_metrics(g: pd.DataFrame, growth_thr: float) -> dict:
                gross_share=float((gd[gm] > 0).sum()) / int(gm.sum()) if gm.any() else np.nan,
                cash_n=int(cm.sum()),
                cash_share=float(cb[cm].eq(1).sum()) / int(cm.sum()) if cm.any() else np.nan)
-    vals = [res["growth_share"], res["profit_share"], res["both_share"]]
+    vals = [res["growth_share"], res["profit_share"]]
     if res["gross_n"] > 0:
         vals.append(res["gross_share"])
     if res["cash_n"] > 0:
@@ -563,6 +575,7 @@ def aggregate_industry(cfg: dict, comp: pd.DataFrame, universe: pd.DataFrame, ba
     rg = int(cfg.get("round_digits", 6))
     thr = float(cfg["growth_threshold"])
     small_n = int(cfg["small_sample_n"])
+    fin_sectors = set(cfg.get("financial_sectors", []))
     all_sectors = sorted(set(universe["sector"].dropna().astype(str)))
     c = comp[comp["status"].eq("可比")].copy()
     rows = []
@@ -572,28 +585,37 @@ def aggregate_industry(cfg: dict, comp: pd.DataFrame, universe: pd.DataFrame, ba
             continue
         m = _core_metrics(g, thr)
         tot = int((universe["sector"] == sec).sum())
+        fin_n = int(g["financial"].sum())
         r = dict(sector=sec, n=m["n"],
                  sales_median=m["sales_median"], growth_share=m["growth_share"],
                  profit_share=m["profit_share"], gross_share=m["gross_share"],
                  both_share=m["both_share"], cash_share=m["cash_share"],
                  gross_n=m["gross_n"], cash_n=m["cash_n"],
                  n_universe=tot, coverage=(m["n"] / tot if tot else np.nan),
-                 financial_n=int(g["financial"].sum()),
+                 financial_n=fin_n,
+                 is_financial_sector=int(sec in fin_sectors or (m["n"] > 0 and fin_n == m["n"])),
                  small_sample=int(m["n"] < small_n),
                  breadth_score=m["breadth_score"])
         rows.append(r)
+    if not rows:
+        return pd.DataFrame(columns=REQUIRED_INDUSTRY + ["gross_n", "cash_n", "n_universe", "coverage",
+                                                         "financial_n", "is_financial_sector", "small_sample",
+                                                         "breadth_score", "breadth_rank", "fin_breadth_rank"])
     ind = pd.DataFrame(rows)
-    # ranks only for adequate sample sizes
+    # ranks only for adequate sample sizes; non-financial and financial ranked separately
     ind["breadth_rank"] = pd.NA
-    elig = ind["n"] >= small_n
-    if elig.any():
-        order = ind.loc[elig].sort_values(["breadth_score", "n"], ascending=[False, False]).index
+    ind["fin_breadth_rank"] = pd.NA
+    elig_nonfin = (ind["n"] >= small_n) & (ind["is_financial_sector"] == 0)
+    if elig_nonfin.any():
+        order = ind.loc[elig_nonfin].sort_values(["breadth_score", "n"], ascending=[False, False]).index
         ind.loc[order, "breadth_rank"] = range(1, len(order) + 1)
-    if ind.empty:
-        return ind
-    ind["_small"] = ind["small_sample"].fillna(1)
+    elig_fin = (ind["n"] >= small_n) & (ind["is_financial_sector"] == 1)
+    if elig_fin.any():
+        order = ind.loc[elig_fin].sort_values(["breadth_score", "n"], ascending=[False, False]).index
+        ind.loc[order, "fin_breadth_rank"] = range(1, len(order) + 1)
+    ind["_grp"] = np.where(ind["small_sample"].fillna(1) == 1, 2, np.where(ind["is_financial_sector"] == 1, 1, 0))
     ind["_score"] = ind["breadth_score"].fillna(-1)
-    ind = ind.sort_values(["_small", "_score", "n", "sector"], ascending=[True, False, False, True]).drop(columns=["_small", "_score"])
+    ind = ind.sort_values(["_grp", "_score", "n", "sector"], ascending=[True, False, False, True]).drop(columns=["_grp", "_score"])
     # rounding numeric output columns (keep counts ints)
     for col in ["sales_median", "growth_share", "profit_share", "gross_share", "both_share", "cash_share",
                 "coverage", "breadth_score"]:
@@ -724,7 +746,7 @@ def _readme_batch(st: dict, ind: pd.DataFrame, comp: pd.DataFrame, batch: str) -
     lines.append("- 报告期：%s；信息截止日：%s；字段口径见代码目录的 README.md。" % (s["report_date"], s["cutoff"]))
     lines.append("- 候选上市池（按信息截止日已上市）：%d 家（沪深 %d，北交所 %d）；status=可比 %d 家；覆盖率 %.2f%%。" %
                  (s["universe"], s["universe_main"], s["universe_bse"], s["comparable"], 100 * s["coverage"]))
-    lines.append("- 其中报告期末之后、信息截止日之前新上市 %d 家（`listed_by_report_end=0`）；若要严格报告期末上市口径，可在公司.csv 过滤 `listed_by_report_end==1` 后重聚合。" % s.get("listed_after_report_end", 0))
+    lines.append("- 其中报告期末之后、信息截止日之前新上市 %d 家（`listed_by_report_end=0`），主口径已标为不可比并剔除行业分母。" % s.get("listed_after_report_end", 0))
     lines.append("- 其中北交所可比 %d 家。当前期公告晚于截止日 %d 家；任一输入 UPDATE_DATE 晚于截止日 %d 家（剔除主口径）。" %
                  (s["bse_comparable"], s["notice_late"], s["updated_after_cutoff"]))
     lines.append("- 公司.csv：%d 行；行业.csv：%d 行（有可比样本的行业）。" % (len(comp), len(ind)))
@@ -736,9 +758,9 @@ def _readme_batch(st: dict, ind: pd.DataFrame, comp: pd.DataFrame, batch: str) -
     for k, v in sorted(s["noncomparable_status"].items(), key=lambda kv: -kv[1])[:12]:
         lines.append("| %s | %d |" % (k.replace("|", "/"), v))
     lines.append("")
-    lines.append("## 广度靠前行业（n≥10；breadth_score = growth/profit/both 与可用 gross/cash_share 的等权均值，仅作排序，不是收益预测）")
+    lines.append("## 广度靠前非金融行业（n≥10；breadth_score = growth/profit 与可用 gross/cash_share 的等权均值，不重复计入 both_share，仅作排序，不是收益预测）")
     lines.append("")
-    top = ind[ind["n"] >= 10].head(15)
+    top = ind[ind["breadth_rank"].notna()].head(15)
     lines.append("| 排名 | 行业 | n | 营收同比中位数 | ≥15%占比 | 扣非改善占比 | 毛利率提升占比 | 双改善占比 | 现金流改善占比 | 综合分 |")
     lines.append("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|")
     for _, r in top.iterrows():
@@ -749,6 +771,20 @@ def _readme_batch(st: dict, ind: pd.DataFrame, comp: pd.DataFrame, batch: str) -
             p(r["profit_share"]), p(r["gross_share"]), p(r["both_share"]), p(r["cash_share"]),
             "" if pd.isna(r["breadth_score"]) else "%.3f" % r["breadth_score"]))
     lines.append("")
+    fin_top = ind[ind["fin_breadth_rank"].notna()] if "fin_breadth_rank" in ind.columns else ind.iloc[0:0]
+    if not fin_top.empty:
+        lines.append("## 金融行业单列排名（n≥10；无毛利率项，单独排序不与非金融混排）")
+        lines.append("")
+        lines.append("| 金融排名 | 行业 | n | 营收同比中位数 | ≥15%占比 | 扣非改善占比 | 双改善占比 | 现金流改善占比 | 综合分 |")
+        lines.append("|---:|---|---:|---:|---:|---:|---:|---:|---:|")
+        for _, r in fin_top.sort_values("fin_breadth_rank").iterrows():
+            def pf(x):
+                return "" if pd.isna(x) else "%.1f%%" % (100 * x)
+            lines.append("| %d | %s | %d | %s | %s | %s | %s | %s | %s |" % (
+                int(r["fin_breadth_rank"]), r["sector"], int(r["n"]), pf(r["sales_median"]), pf(r["growth_share"]),
+                pf(r["profit_share"]), pf(r["both_share"]), pf(r["cash_share"]),
+                "" if pd.isna(r["breadth_score"]) else "%.3f" % r["breadth_score"]))
+        lines.append("")
     if "same_n" in ind.columns and ind["same_n"].notna().any():
         lines.append("## 同样本环比（Q3 对 Q2；只取两期 status=可比 的交集）")
         lines.append("")

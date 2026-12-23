@@ -5,7 +5,7 @@
 - 单季营业收入同比高增（缺省门槛 ≥ 15%）的公司占比；
 - 单季扣非归母净利润金额较上年同季改善的公司占比；
 - 单季毛利率较上年同季提升的公司占比（仅适用非金融报表）；
-- 累计经营净现金流较上年同期改善的公司占比；
+- 单季经营净现金流较上年同季改善的公司占比；
 - 上述可用分量的简单均值、行业样本数和排名。
 
 它的用途是形成**研究线索**：观察哪些行业的增长、盈利、毛利率和现金流的改善同时较多，以及样本量是否足够。`breadth_score`、`breadth_rank` 和任何行业汇总都**不是收益预测、估值判断或买入建议**，也不能替代对具体公司的业务、合同、应收、存货、资本开支和价格的核实。
@@ -187,12 +187,12 @@ python scan.py --help
 | `sector` | 最新 EM2016 二级行业快照，不是历史时点分类 |
 | `notice` | 本报告期利润表的 `NOTICE_DATE`；无本期报告为空白 |
 | `sales_yoy` | **单季**营业总收入同比，小数；本期单季及上年同季单季均由累计值差分，分母必须 > 0，否则空白 |
-| `profit_better` | 本期单季扣非归母净利润金额 > 上年同季同口径金额则 1，否则 0；缺数空白。比较的是金额方向，亏损收窄也可能为 1，不是同比增速 |
+| `profit_better` | 本期单季扣非归母净利润 > 0 且 > 上年同季同口径金额则 1（含盈利增长与扭亏为盈），否则 0；缺数空白。仍处于亏损的微幅减亏另记在 `loss_narrowed`，不计入 `profit_better` |
 | `gross_delta` | 单季毛利率 − 上年同季单季毛利率，小数差（0.02 即 +2 个百分点）；金融报表不适用，缺营业成本/营收非正时空白 |
 | `core` | 本期单季扣非归母净利润，亿元 |
 | `revenue` | 本期单季营业总收入，亿元 |
-| `cash_better` | 本期**累计**（年初至今）经营净现金流 > 上年同期累计则 1，否则 0；不是单季现金流，缺两期数据则空白 |
-| `status` | 等于 `可比` 才进入行业聚合；否则为原因说明（如公告晚于截止日、截止日后更新、单季营收/扣非缺数、同期单季营收≤0、单季营收≤0、未披露报告、公告日期缺失），多个原因用 `；` 连接 |
+| `cash_better` | 本期**单季**经营净现金流 > 上年同季单季则 1，否则 0；缺任一期现金流差分输入则空白 |
+| `status` | 等于 `可比` 才进入行业聚合；否则为原因说明（如公告晚于截止日、截止日后更新、报告期末后上市(新股)、单季营收/扣非缺数、同期单季营收≤0、单季营收≤0、未披露报告、公告日期缺失），多个原因用 `；` 连接 |
 
 附加列：
 
@@ -205,16 +205,18 @@ python scan.py --help
 | `gross_status` | `适用` / `金融不适用` / `缺营业成本` / `营收非正` |
 | `revenue_prev`、`core_prev` | 上年同季单季营收、单季扣非归母净利润，亿元 |
 | `profit_delta` | 单季扣非金额同比变动（本年同季 − 上年同季），亿元 |
+| `loss_narrowed` | 1=本期单季扣非仍 ≤ 0 但高于上年同季（亏损收窄），否则 0；用于与正盈利改善区分 |
 | `gross`、`gross_prev` | 本期、上年同季单季毛利率（小数） |
-| `cash_ytd`、`cash_ytd_prev`、`cash_delta` | 本期年初至今累计经营净现金流、上年同期累计、差额，亿元 |
+| `cash_q`、`cash_q_prev`、`cash_delta` | 本期单季经营净现金流、上年同季单季、单季差额，亿元 |
+| `cash_ytd`、`cash_ytd_prev` | 本期与上年同期年初至今累计经营净现金流（审计参考），亿元 |
 | `both_better` | 1= `sales_yoy ≥ 0.15` 且 `profit_better = 1`；否则 0；缺数空白。行业 `both_share` 的分子口径 |
-| `notice_max` | 本批所有使用的利润表四期和现金流量表两期 `NOTICE_DATE` 最大值 |
+| `notice_max` | 本批所有使用的利润表与现金流量表各期 `NOTICE_DATE` 最大值 |
 | `updated_max` | 本批所有使用报表 `UPDATE_DATE` 最大值 |
 | `notice_late` | 1=任一使用报表公告晚于截止日；0 否则 |
 | `updated_after_cutoff` | 1=任一使用报表的 `UPDATE_DATE > cutoff`（修订风险）；0 否则 |
-| `cash_available` | 1=两期累计经营现金流均可计算；0 否则 |
+| `cash_available` | 1=两期单季经营现金流均可计算；0 否则 |
 | `list_date` | 上市日期：沪深取 `meta.ipo`，北交所取 F10 上市日；缺失留空 |
-| `listed_by_report_end` | 1=上市日 ≤ 报告期末；0=报告期末之后才上市（可按此回退“报告期末已上市”口径） |
+| `listed_by_report_end` | 1=上市日 ≤ 报告期末；0=报告期末之后才上市（主口径已标为不可比并剔除行业分母） |
 | `data_source` | 本行使用的输入来源组合：`local`（含 `inputs` 本地覆盖可能显示为 local/inputs 的实际实现标记）、`api` 等；精确字符串由 `Store.table()` 内部 `_src` 决定（`inputs` / `local` / `api`），多个来源以 `+` 连接 |
 | `missing_inputs` | 缺失的输入报表清单，如 `利润表2026-03-31;现金流量表2026-06-30` |
 | `notes` | 可比公司的补充提示（如现金流缺数、毛利率不适用），不改变 `status` |
@@ -243,9 +245,11 @@ python scan.py --help
 | `n_universe` | 该行业候选公司数（含不可比） |
 | `coverage` | `n / n_universe` |
 | `financial_n` | 该行业中 `financial=1` 的公司数 |
+| `is_financial_sector` | 1=金融行业（与非金融分榜排名），否则 0 |
 | `small_sample` | `n < small_sample_n`（缺省 10）时为 1，否则 0 |
-| `breadth_score` | 可用分量的简单算术平均：`growth_share`、`profit_share`、`both_share` 总在；若 `gross_n > 0` 加 `gross_share`，若 `cash_n > 0` 加 `cash_share`。金融业无毛利分量，因此与含毛利行业并非完全同口径。 |
-| `breadth_rank` | 仅 `n ≥ small_sample_n` 的行业按 `breadth_score` 降序、`n` 降序参与排名，从 1 开始；样本不足为空白。 |
+| `breadth_score` | 可用正交分量的简单算术平均：`growth_share`、`profit_share` 总在；若 `gross_n > 0` 加 `gross_share`，若 `cash_n > 0` 加 `cash_share`（不再重复计入 `both_share`）。 |
+| `breadth_rank` | 仅非金融且 `n ≥ small_sample_n` 的行业按 `breadth_score` 降序、`n` 降序参与排名，从 1 开始；金融或样本不足为空白。 |
+| `fin_breadth_rank` | 仅金融且 `n ≥ small_sample_n` 的行业单独按 `breadth_score` 降序、`n` 降序排名，不与非金融混排。 |
 
 - 行业表按 `small_sample`（0 在前）、`breadth_score` 降序、`n` 降序、`sector` 排序。
 - 当 `qoq_previous` 配置了相邻上期且上期输出存在时，行业表还追加同样本环比列：`same_n`、`q2_same_sales_median`、`q2_same_growth_share`、`q2_same_profit_share`、`q2_same_gross_share`、`q2_same_both_share`、`q2_same_cash_share`、`d_sales_median`、`d_growth_share`、`d_profit_share`、`d_gross_share`、`d_both_share`、`d_cash_share`、`qoq_note`。`same_n` 是两期都 `status=可比` 且在同一行业的交集公司数；`q2_same_*` 是这些公司在上一期的指标；`d_* = 本期同样本指标 − 上期同样本指标`。`same_n < small_sample_n` 标“样本小(n=…)，仅提示”，`same_n < 3 × small_sample_n` 标“样本较小(n=…)，谨慎”，更小样本不能当行业结论。没有相邻上期输出时这些列为空并在 `qoq_note` 写明未做环比。
@@ -305,15 +309,15 @@ python fetch_profiles.py --fetch-date 2026-12-21
 - **北交所**：`bse_list` 中代码以 `920` 开头且上市日 ≤ `cutoff` 的证券；排除旧代码/非股票代码，不按简称含“退”等字样删行。北交所缺失报告仍进入候选并标不可比。
 - 名称和行业补全：`master` 缺失名称时优先用 `profiles_supplement.SECURITY_NAME_ABBR` 和补数利润表里的简称；行业缺失或“未分类”时只用同一级 EM2016 二级行业补，不用更粗/更细的 `f100` 等字段。补不上的保持“未分类”或空名，由 `verify` 暴露。
 - `alias` 是可选的代码迁移映射，旧代码和新代码只保留新代码一次；必须在 `profiles_supplement` 有目标代码。当前公开配置为空，不预置任何公司。
-- 当前 `config.json` 两个批次的候选池按信息截止日已上市定义；报告期末之后但截止日前新上市的公司也进入候选（`listed_by_report_end=0`），可在公司表过滤后重新聚合为“报告期末已上市”口径。这是两个不同分母，不能混用。
+- 候选池按信息截止日已上市留档，但报告期末之后才上市的新股（`listed_by_report_end=0`）在主口径中标记 `status="报告期末后上市(新股)"`，自动剔除出行业可比分母，避免将上市前招股书追溯报表混入常规定期报告分母。
 
 ### 6.2 单季与同比
 
 - 输入为年内累计数。单季值：Q1 直接取一季累计；Q2 = 中报累计 − Q1 累计；Q3 = 前三季累计 − 中报累计；Q4 = 年报累计 − 前三季累计（`batch_dates()` 同时给出上年同期和上年同期期初日期用于同比）。
 - `sales_yoy = 本期单季营收 / 上年同季单季营收 − 1`，分母必须 > 0；本期或上年同期单季营收 ≤ 0 或缺数时标不可比/留空，不做零值填补。
-- `profit_better` 仅比较单季扣非归母净利润金额是否大于上年同季金额；即使金额仍为负，只要亏损收窄也可能为 1。它不是扣非同比增速。
+- `profit_better` 要求单季扣非归母净利润 > 0 且高于上年同季（覆盖盈利增长与扭亏为盈）；仍为负值的亏损收窄单独标在 `loss_narrowed=1`，不混入 `profit_better` 与 `both_better`。
 - `gross_delta` = 本期单季毛利率 − 上年同季单季毛利率，毛利率 =（单季营收 − 单季营业成本）/ 单季营收；仅非金融报表且两期营收与成本齐全、两期营收均 > 0 时适用。
-- `cash_better` 比较本期累计经营净现金流与上年同期累计（Q2 对 H1，Q3 对 9M），不是单季现金流。毛利率或现金流缺数不改变 `status=可比`，但会让对应 share 的分母变小，并在 `gross_n`、`cash_n`、`notes` 中显示。
+- `cash_better` 比较本期单季经营净现金流与上年同季单季（由累计现金流差分得到，与营收/扣非/毛利口径对齐）。毛利率或现金流缺数不改变 `status=可比`，但会让对应 share 的分母变小，并在 `gross_n`、`cash_n`、`notes` 中显示。
 - 主可比口径 `status=可比`：本期利润表存在；本期及基期所需的利润表期数齐全；单季营收、单季扣非金额均可算且两期单季营收 > 0；公告日全部 ≤ cutoff；任一使用输入 `UPDATE_DATE` 不晚于 cutoff；用到的 `NOTICE_DATE` 不缺。金融报表仅影响毛利率，不影响收入/扣非/现金流聚合。其他原因全部写进 `status`，缺数不当作 0。
 
 ### 6.3 行业聚合与排序

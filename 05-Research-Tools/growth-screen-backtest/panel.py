@@ -61,7 +61,8 @@ def financial(a):
 
 def reaction(d):
     cal=calendar().index;cl=array('close');m=array('market');ix=names().index.get_indexer(d.code);assert min(ix)>=0
-    start=cal.searchsorted(d.notice);end=np.minimum(start+2,cal.searchsorted(d.cut,'right')-1);valid=(end>=start)&(start>0)
+    start=cal.searchsorted(d.notice);pre_trade=np.minimum(cal.searchsorted(d.cut,'right'),len(cal)-1)
+    end=np.minimum(start+2,pre_trade);valid=(end>=start)&(start>0)&(start<len(cal))
     ans=np.full(len(d),np.nan);a=start[valid]-1;b=end[valid];j=ix[valid]
     base=cl[a,j];ans[valid]=cl[b,j]/np.where(base>0,base,np.nan)/(m[b]/m[a])-1
     return ans

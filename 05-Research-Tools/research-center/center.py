@@ -31,31 +31,48 @@ def selection(db,asof=None,known=None):
         elif tag=='价格检验' and s['period']>=priceDay:
             prices=json.loads(raw(db,s['digest']).decode('utf-8-sig'));priceDay=s['period']
     frames=[]
+    cfg_thr=0.15
+    for cand_cfg in (BASE/'扫描'/'config.json', BASE.parent/'market-scan'/'config.json'):
+        if cand_cfg.is_file():
+            try:cfg_thr=float(json.loads(cand_cfg.read_text(encoding='utf-8')).get('growth_threshold',0.15));break
+            except Exception:pass
     for p,s in sorted(scans.items())[-2:]:
-        c,g=parse_scan(raw(db,s['digest']));cols='code name sector notice sales_yoy profit_better gross_delta core revenue cash_better status'.split()
+        blob_bytes=raw(db,s['digest']);doc=json.loads(blob_bytes);c,g=doc['companies'],doc['sectors']
+        thr=float(doc.get('growth_threshold',cfg_thr))
+        cols='code name sector notice sales_yoy profit_better both_better gross_delta core revenue cash_better status'.split()
         # A later disclosure/update may be present in a source file for auditing;
         # never show its financial values in the public-date view.
-        frames.append({'period':p,'cut':s['cut'],'total':len(c),'n':sum(r['status']=='可比' for r in c),'sectors':g,
-                       'firms':{r['code']:{k:r.get(k,'') if r['status']=='可比' or k in ('code','name','sector','status') else '' for k in cols} for r in c}})
+        frames.append({'period':p,'cut':s['cut'],'total':len(c),'n':sum(r['status']=='可比' for r in c),'sectors':g,'growth_threshold':thr,
+                       'firms':{r['code']:{k:r.get(k,'') if r['status']=='可比' or k in ('code','name','sector','status') else '' for k in cols if k in r or k!='both_better'} for r in c}})
     if len(frames)==2:
-        left,right=(f['firms'] for f in frames);pairs={}
+        left,right=(f['firms'] for f in frames);t_left,t_right=(f['growth_threshold'] for f in frames);pairs={}
         for code,r in right.items():
             a=left.get(code)
             if not a or a['sector']!=r['sector'] or a['status']!='可比' or r['status']!='可比':continue
             pairs.setdefault(r['sector'],[]).append((a,r))
-        def both(x):return int(float(x['sales_yoy'])>=.15 and float(x['profit_better'])==1)
+        def both(x,thr):
+            bb=x.get('both_better','')
+            if bb not in ('',None):return int(float(bb)==1)
+            return int(float(x['sales_yoy'])>=thr and float(x['profit_better'])==1)
         for g in frames[-1]['sectors']:
             sample=pairs.get(g['sector'],[]);g['commonN']=len(sample)
-            g['commonChange']=sum(both(r)-both(a) for a,r in sample)/len(sample) if sample else None
+            g['commonChange']=sum(both(r,t_right)-both(a,t_left) for a,r in sample)/len(sample) if sample else None
     for f in frames[0:-1]:f.pop('firms')
     return dict(asof=cut,known=known,logged=max([e['logged'] for e in log]+[s['logged'] for s in ss],default='—'),sources=ss,frames=frames,
                 log=log,last=[e['id'] for e in last],pending=[e['id'] for e in pending],replay=replay,origin=origin,docs=documents,prices=prices,scores=scored(log),
                 priceDay=priceDay,stages=POOL,kinds=[x for x in TYPES if x!='历史导入'])
 
+NUM_STR=re.compile(r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)%?')
 def csv_bytes(data,keys):
     buf=io.StringIO(newline='');w=csv.DictWriter(buf,keys,extrasaction='ignore');w.writeheader()
     for d in data:
-        w.writerow({k:("'"+v if isinstance(v,str) and v.lstrip().startswith(('=','@','+','-')) else v) for k,v in d.items()})
+        row={}
+        for k,v in d.items():
+            if isinstance(v,str):
+                s=v.lstrip()
+                if s.startswith(('=','@','+','-')) and not NUM_STR.fullmatch(s):v="'"+v
+            row[k]=v
+        w.writerow(row)
     return buf.getvalue().encode('utf-8-sig')
 
 def handoff(data):

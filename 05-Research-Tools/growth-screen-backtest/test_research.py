@@ -1,7 +1,7 @@
 import unittest
 import pandas as pd,numpy as np
 from market import ART,calendar,names,array
-from panel import financial,RENAME,score
+from panel import financial,RENAME,score,reaction
 from backtest import trade,pick,ENTRIES,CUTS
 
 class TestPipeline(unittest.TestCase):
@@ -54,6 +54,15 @@ class TestPipeline(unittest.TestCase):
                 x[col]=0
             p2=pick(score(x))
             for key in p1:np.testing.assert_array_equal(p1[key],p2[key])
+
+    @unittest.skipUnless((ART/'close.npy').exists(),'requires compiled tape')
+    def test_reaction_weekend_cutoff(self):
+        cal=calendar().index;code=names().index[0]
+        d=pd.DataFrame({'code':[code,code],'notice':[pd.Timestamp('2023-04-29'),pd.Timestamp('2023-04-30')],'cut':[pd.Timestamp('2023-04-30'),pd.Timestamp('2023-04-30')]})
+        ans=reaction(d)
+        self.assertTrue(np.isfinite(ans).all())
+        cut_pos=CUTS.index(pd.Timestamp('2023-04-30'))
+        self.assertLess(cal.searchsorted(pd.Timestamp('2023-04-30'),'right'),ENTRIES[cut_pos])
 
     @unittest.skipUnless((ART/'close.npy').exists(),'requires compiled tape')
     def test_halt_adjustment(self):

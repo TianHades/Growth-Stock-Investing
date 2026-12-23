@@ -278,12 +278,19 @@ with ledger.open_db(create=True) as db:
         pack = json.loads(DEMO.read_text(encoding="utf-8"))
         items = pack["items"]
         by = {}
-        for event in items:
+        for event in items[:-1]:
             ledger.validate(event, by)
             by[ledger.sha(ledger.canonical(event).encode("utf-8"))] = event
         forecast, review = items[2], items[-1]
+        ledger.validate(review, by)
         self.assertEqual(review["target"], ledger.sha(ledger.canonical(forecast).encode("utf-8")))
         self.assertIn("虚构示例", review["summary"])
+        # R11：若该预测已被复核，再对同一 target 追加第二条复核必须拒绝。
+        by_after = dict(by)
+        by_after[ledger.sha(ledger.canonical(review).encode("utf-8"))] = review
+        with self.assertRaises(ValueError) as dup_caught:
+            ledger.validate(dict(review, date="2026-07-01", pub="2026-07-01", stage="证伪", amount=5.0), by_after)
+        self.assertIn("已有复核", str(dup_caught.exception))
 
         def rejects(change, fragment):
             candidate = copy.deepcopy(review)
@@ -362,6 +369,77 @@ with ledger.open_db(create=True) as db:
         self.assertIn("复核须引用本对象的在先任务或预测完整ID", proc.stdout + proc.stderr)
         self.assertEqual(self._counts(), (7, 1, 1))
         self.assertIn("完整性通过，事件数 7", self._run("verify").stdout)
+
+    def test_06_r11_r12_r13_r17_hardening(self):
+        import center
+        db_path = self.home / "资料库" / "投研.sqlite3"
+        base_f = dict(
+            kind="预测", key="000000", name="示例科技（虚构示例）",
+            date="2026-01-10", pub="2026-01-10", author="虚构示例研究员",
+            topic="虚构示例·年度扣非（亿元）", summary="虚构示例首版",
+            source="虚构示例", risk="虚构示例反证", due="2026-04-30",
+            amount=10.0, unit="亿元", base=9.0, low=8.0, high=12.0,
+        )
+        f2 = dict(base_f, date="2026-02-10", pub="2026-02-10", summary="虚构示例二版", amount=14.0, low=11.0, high=16.0)
+        with ledger.open_db(db_path, create=True) as db:
+            self.assertEqual(ledger.append(db, [base_f, f2]), 2)
+            p1, p2 = ledger.events(db)
+            rev = dict(
+                kind="复核", key="000000", name="示例科技（虚构示例）",
+                date="2026-04-30", pub="2026-04-30", author="虚构示例复核员",
+                topic=base_f["topic"], summary="虚构示例结算", source="虚构示例",
+                risk="虚构示例复盘", stage="兑现", target=p2["id"], amount=12.0, unit="亿元",
+            )
+            self.assertEqual(ledger.append(db, [rev]), 1)
+            # 重复导入完全相同复核保持幂等
+            self.assertEqual(ledger.append(db, [rev]), 0)
+            # R12：结算新版后，同序列旧版自动按同口径结算误差
+            scores = ledger.scored(ledger.events(db))
+            self.assertEqual(scores[1]["error"], -2.0)
+            self.assertEqual(scores[0]["actual"], 12.0)
+            self.assertEqual(scores[0]["error"], 2.0)
+            self.assertEqual(scores[0]["result"], "同口径已结算")
+            self.assertEqual(scores[0]["in_range"], 1)
+            # R11：禁止对已复核目标再次挂载新复核洗白结论
+            wash = dict(rev, date="2026-05-01", pub="2026-05-01", stage="证伪", amount=5.0)
+            with self.assertRaises(ValueError) as cm:
+                ledger.append(db, [wash])
+            self.assertIn("已有复核", str(cm.exception))
+            # R13：研究池状态与模拟目标一致性校验
+            sim0 = dict(
+                kind="模拟决策", key="000000", name="示例科技（虚构示例）",
+                date="2026-03-01", pub="2026-03-01", author="虚构示例研究员",
+                topic="虚构示例·模拟目标", summary="虚构示例", source="虚构示例",
+                risk="虚构示例", due="2026-06-01", amount=0, unit="%", peer="现金",
+            )
+            with self.assertRaises(ValueError) as cm:
+                ledger.append(db, [sim0])
+            self.assertIn("先加入研究池", str(cm.exception))
+            pool_focus = dict(sim0, kind="研究池", stage="重点", topic="虚构示例·入池")
+            pool_focus.pop("amount"); pool_focus.pop("unit"); pool_focus.pop("peer")
+            with self.assertRaises(ValueError) as cm:
+                ledger.append(db, [pool_focus, dict(sim0, amount=10)])
+            self.assertIn("核心候选或模拟持有", str(cm.exception))
+            pool_hold = dict(pool_focus, stage="模拟持有")
+            with self.assertRaises(ValueError) as cm:
+                ledger.append(db, [pool_hold])
+            self.assertIn("须对应非零模拟目标", str(cm.exception))
+            # 合法：同日核心候选+非零权重，随后同日清零+已排除
+            pool_core = dict(pool_focus, stage="核心候选")
+            self.assertEqual(ledger.append(db, [pool_core, dict(sim0, amount=10)]), 2)
+            pool_excl = dict(pool_focus, date="2026-03-10", pub="2026-03-10", stage="已排除")
+            with self.assertRaises(ValueError) as cm:
+                ledger.append(db, [pool_excl])
+            self.assertIn("先将模拟目标归零", str(cm.exception))
+            self.assertEqual(ledger.append(db, [dict(sim0, date="2026-03-10", pub="2026-03-10", amount=0), pool_excl]), 2)
+            self.assertEqual(ledger.verify(db), 7)
+        # R17：CSV 注入转义保留纯负数字符串，拦截公式注入
+        out = center.csv_bytes([{"a": "-12.5", "b": "-1+1", "c": "=SUM(A1)", "d": "+0.5%", "e": "@cmd"}], ["a", "b", "c", "d", "e"]).decode("utf-8-sig")
+        self.assertIn("-12.5", out)
+        self.assertNotIn("'-12.5", out)
+        self.assertIn("'-1+1", out)
+        self.assertIn("'=SUM(A1)", out)
+        self.assertIn("'@cmd", out)
 
 
 if __name__ == "__main__":
